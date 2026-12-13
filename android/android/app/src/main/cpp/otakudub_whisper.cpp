@@ -136,6 +136,27 @@ bool loadWav(
     return true;
 }
 
+// Whisper invents text on music/noise and can emit zero-length segments.
+// Either one used to fail the whole dub ("invalid dialogue segments") or got
+// dubbed as nonsense. Keep only real, timed speech.
+bool keepSegment(const char* text, double duration, float noSpeechProb) {
+    if (!text) return false;
+    const std::string value(text);
+    if (value.find_first_not_of(" \t\r\n") == std::string::npos) return false;
+    if (duration < 0.2) return false;
+    // 0.85 (not Whisper's 0.6): only drop segments that are almost certainly
+    // music/noise, so real speech over loud music is not thrown away.
+    if (noSpeechProb > 0.85f) return false;
+    static const char* const artefacts[] = {
+        "ご視聴ありがとうございました", "チャンネル登録",
+        "Thanks for watching", "Subtitles by"
+    };
+    for (const char* artefact : artefacts) {
+        if (value.find(artefact) != std::string::npos) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C"
@@ -297,6 +318,13 @@ Java_co_parikshit_otakudub_MainActivity_nativeTranscribeWav(
         const double timeOffset = static_cast<double>(offset) / 16000.0;
         const int count = whisper_full_n_segments(context);
         for (int i = 0; i < count; ++i) {
+        if (!keepSegment(
+                whisper_full_get_segment_text(context, i),
+                (whisper_full_get_segment_t1(context, i) -
+                 whisper_full_get_segment_t0(context, i)) / 100.0,
+                whisper_full_get_segment_no_speech_prob(context, i))) {
+            continue;
+        }
         jobject segment = env->NewObject(
             mapClass,
             mapConstructor

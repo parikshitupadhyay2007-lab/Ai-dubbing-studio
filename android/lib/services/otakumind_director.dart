@@ -1,6 +1,7 @@
 import '../models/dub_project.dart';
 import 'dialogue_quality_gate.dart';
 import 'anime_scene_matcher.dart';
+import 'duration_budget.dart';
 import 'offline_engine.dart';
 
 /// OtakuMind is the offline dubbing director, never an interactive chatbot.
@@ -95,10 +96,18 @@ class OtakuMindDirector {
     for (var i = 0; i < batch.length; i++) {
       final candidate = checked[i].translation.trim();
       final previous = batch[i].translation.trim();
+      // A refinement must never make a line that already overruns its scene
+      // any longer. Accept it only if it fits the window, or is strictly
+      // shorter than the line it replaces.
+      final window = batch[i].end - batch[i].start;
+      final candidateWords = DurationBudget.wordCount(candidate);
+      final fitsWindow =
+          DurationBudget.fits(candidate, window, project.targetLanguage);
+      final shorter = candidateWords < DurationBudget.wordCount(previous);
       if (DialogueQualityGate.acceptableTranslation(
           candidate, batch[i].original,
           project.sourceLanguage, project.targetLanguage) &&
-          candidate.length <= previous.length * 2 + 24) {
+          (fitsWindow || shorter)) {
         accepted[batch[i].id] = candidate;
       }
     }

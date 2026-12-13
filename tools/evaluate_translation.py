@@ -67,7 +67,7 @@ def main():
     parser.add_argument("reviews_jsonl")
     parser.add_argument("--fail-on-critical", action="store_true")
     parser.add_argument("--production-gate", action="store_true",
-                        help="Require 200 reviewed segments, 95% meaning pass, no critical failures")
+                        help="Require 200 reviewed segments, 95%% meaning pass, no critical failures")
     args = parser.parse_args()
     try:
         report = evaluate(args.reviews_jsonl)

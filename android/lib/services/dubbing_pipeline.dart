@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'character_voice_caster.dart';
 import 'dialogue_quality_gate.dart';
+import 'duration_budget.dart';
 import 'offline_engine.dart';
 import 'otakumind_director.dart';
 import 'anime_scene_matcher.dart';
@@ -52,9 +53,44 @@ class DubbingPipeline {
     ];
   }
 
+  /// When true, lines whose speaker could not be identified are given the
+  /// nearest identified speaker (previous line first) so the dub can finish.
+  /// Set to false to require manual voice assignment for every unknown line.
+  static const bool autoResolveUnknownSpeakers = true;
+
+  bool _isUnknown(DubSegment s) =>
+      s.speakerId.trim().isEmpty || s.speakerId == 'unknown';
+
+  void _resolveUnknownSpeakers(DubProject project) {
+    final ordered = List<DubSegment>.from(project.segments)
+      ..sort((a, b) => a.start.compareTo(b.start));
+    String? last;
+    for (final s in ordered) {
+      if (_isUnknown(s)) {
+        if (last != null) {
+          s.speakerId = last;
+          s.speakerConfidence = 0.05;
+        }
+      } else {
+        last = s.speakerId;
+      }
+    }
+    // Leading unknown lines take the first identified speaker; if nobody was
+    // identified at all, everything becomes a single speaker.
+    final firstKnown = ordered.where((s) => !_isUnknown(s)).toList();
+    final fallback = firstKnown.isEmpty ? 'speaker_1' : firstKnown.first.speakerId;
+    for (final s in ordered) {
+      if (_isUnknown(s)) {
+        s.speakerId = fallback;
+        s.speakerConfidence = 0.05;
+      }
+    }
+  }
+
   Future<void> _assignCharacterVoices(
     DubProject project,
   ) async {
+    if (autoResolveUnknownSpeakers) _resolveUnknownSpeakers(project);
     final available = VoiceCatalog.available(project.targetLanguage);
     if (available.isEmpty) {
       throw OfflineEngineException(
@@ -112,6 +148,8 @@ class DubbingPipeline {
     try {
       project.error = null;
       project.outputPath = null;
+      // Non-fatal problems collected during the run and shown with the result.
+      final notes = <String>[];
 
       // Validate source before loading large models or resuming checkpoints.
       // A picker cache file may disappear after Android reclaims storage.
@@ -124,7 +162,17 @@ class DubbingPipeline {
       await engine.verifyRuntime();
 
       // Fail before expensive inference if soundtrack preservation is unavailable.
-      final separation = await SeparationInstallation.load();
+      // Background-music preservation is a bonus, not a requirement: if the
+      // separation model is missing or fails, export with dialogue only and
+      // say so, instead of blocking every dub.
+      SeparationInstallation? separation;
+      String? separationWarning;
+      try {
+        separation = await SeparationInstallation.load();
+      } catch (error) {
+        separationWarning =
+            'Exported without original background music (separation model unavailable): $error';
+      }
 
       // Existing v5 projects may have reached translation before Android killed
       // the process. Reuse only checkpoints whose data validates.
@@ -261,15 +309,45 @@ class DubbingPipeline {
       // response must not discard earlier valid dialogue in the same batch.
       await _stage(project, ProjectStage.translating, onProgress);
       const batchSize = 4; // Only refinement batches; translation is atomic per line.
-      for (final segment in project.segments) {
+      // One line the model cannot translate must not fail the whole dub: it is
+      // skipped (left silent) and reported. If nothing at all translates, the
+      // first error is shown so the real cause is visible.
+      final untranslatable = <int>{};
+      String? firstTranslationError;
+      for (final segment in List<DubSegment>.from(project.segments)) {
         if (DialogueQualityGate.acceptableTranslation(
           segment.translation, segment.original, project.sourceLanguage,
           project.targetLanguage,
         )) continue;
-        final candidate = await director.translateLine(project, segment);
-        segment.translation = candidate;
-        project.refinedSegmentIds.remove(segment.id);
-        await repository.save(project); // durable successful-line checkpoint
+        // The model samples its output, so a second try often succeeds where
+        // the first was rejected.
+        Object? lastError;
+        var translated = false;
+        for (var attempt = 0; attempt < 2 && !translated; attempt++) {
+          try {
+            final candidate = await director.translateLine(project, segment);
+            segment.translation = candidate;
+            project.refinedSegmentIds.remove(segment.id);
+            await repository.save(project); // durable successful-line checkpoint
+            translated = true;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (!translated) {
+          untranslatable.add(segment.id);
+          firstTranslationError ??= lastError.toString();
+        }
+      }
+      if (untranslatable.isNotEmpty) {
+        if (untranslatable.length == project.segments.length) {
+          throw OfflineEngineException(
+            'No dialogue line could be translated. First error: $firstTranslationError',
+          );
+        }
+        project.segments.removeWhere((s) => untranslatable.contains(s.id));
+        notes.add('${untranslatable.length} line(s) could not be translated and were left silent.');
+        await repository.save(project);
       }
 
       // A completed translation checkpoint is persisted before refinement.
@@ -301,6 +379,36 @@ class DubbingPipeline {
         await repository.save(project);
       }
 
+      // Length-fit pass: translations that are too long for their scene would
+      // overlap the next line. Ask the model to shorten only those lines,
+      // up to two more times. Lines still too long are handled by the
+      // synthesizer (gap borrowing and bounded speed-up).
+      for (var pass = 0; pass < 2; pass++) {
+        final tooLong = project.segments.where((s) => !DurationBudget.fitsWithTolerance(
+            s.translation, s.end - s.start, project.targetLanguage)).toList();
+        if (tooLong.isEmpty) break;
+        for (var offset = 0; offset < tooLong.length; offset += batchSize) {
+          final batch = tooLong.skip(offset).take(batchSize).toList();
+          for (final segment in batch) {
+            project.refinedSegmentIds.remove(segment.id);
+          }
+          Map<int, String> accepted;
+          try {
+            accepted = await director.refineBatch(project, batch);
+          } catch (_) {
+            continue;
+          }
+          for (final segment in batch) {
+            final candidate = accepted[segment.id];
+            if (candidate != null) {
+              segment.translation = candidate;
+              project.refinedSegmentIds.add(segment.id);
+            }
+          }
+          await repository.save(project);
+        }
+      }
+
       // Restore the persistent speaker-to-voice mapping.
       for (final segment in project.segments) {
         final assigned = project.characterVoices[
@@ -325,6 +433,25 @@ class DubbingPipeline {
             'segment ${segment.id}.',
           );
         }
+      }
+
+      // The language model is no longer needed: free its memory before the
+      // voice and mixing stages (phones often run out of RAM otherwise).
+      await engine.releaseLanguageModel();
+
+      // Drop individual unusable lines instead of failing the whole dub.
+      final unusable = project.segments
+          .where((segment) => !SegmentQualityControl.inspect(
+                segment: segment,
+                sourceLanguage: project.sourceLanguage,
+                targetLanguage: project.targetLanguage,
+              ).passed)
+          .map((segment) => segment.id)
+          .toSet();
+      if (unusable.isNotEmpty && unusable.length < project.segments.length) {
+        project.segments.removeWhere((s) => unusable.contains(s.id));
+        notes.add('${unusable.length} line(s) failed quality checks and were left silent.');
+        await repository.save(project);
       }
 
       director.verifyBeforeSynthesis(project);
@@ -392,9 +519,9 @@ class DubbingPipeline {
           throw OfflineEngineException('Synthesis changed character or timing for segment ${segment.id}.');
         }
       }
-      if (returnedIds.length != expectedIds.length ||
-          !returnedIds.containsAll(expectedIds)) {
-        throw OfflineEngineException('Synthesis omitted dialogue segments.');
+      final notVoiced = expectedIds.difference(returnedIds);
+      if (notVoiced.isNotEmpty) {
+        notes.add('${notVoiced.length} line(s) could not be voiced and were left silent.');
       }
 
       // STEP 7: Synchronize dialogue and export MP4
@@ -417,28 +544,37 @@ class DubbingPipeline {
         );
       }
 
-      final stems = await engine.separateSoundtrack(
-        sourcePath: project.sourcePath,
-        modelPath: separation.modelPath,
-        checkpointSha256: separation.sha256,
-        inputName: separation.inputName,
-        outputName: separation.outputName,
-      );
       if (!await File(wavPath).exists() || await File(wavPath).length() <= 44) {
         throw OfflineEngineException('Dialogue mixer returned a missing or empty WAV file.');
       }
-      final accompaniment = stems['accompaniment_path'];
-      if (accompaniment is! String || accompaniment.trim().isEmpty) {
-        throw OfflineEngineException('Instrumental separation produced no accompaniment.');
+      String finalMix = wavPath;
+      if (separation != null) {
+        try {
+          final stems = await engine.separateSoundtrack(
+            sourcePath: project.sourcePath,
+            modelPath: separation.modelPath,
+            checkpointSha256: separation.sha256,
+            inputName: separation.inputName,
+            outputName: separation.outputName,
+          );
+          final accompaniment = stems['accompaniment_path'];
+          if (accompaniment is! String || accompaniment.trim().isEmpty) {
+            throw OfflineEngineException('Instrumental separation produced no accompaniment.');
+          }
+          if (!await File(accompaniment).exists() ||
+              await File(accompaniment).length() <= 44) {
+            throw OfflineEngineException('Separation returned a missing or empty accompaniment WAV.');
+          }
+          finalMix = await engine.mixSoundtrack(
+            dialogueWavPath: wavPath,
+            accompanimentPath: accompaniment,
+          );
+        } catch (error) {
+          finalMix = wavPath;
+          separationWarning =
+              'Exported without original background music (separation failed): $error';
+        }
       }
-      if (!await File(accompaniment).exists() ||
-          await File(accompaniment).length() <= 44) {
-        throw OfflineEngineException('Separation returned a missing or empty accompaniment WAV.');
-      }
-      final finalMix = await engine.mixSoundtrack(
-        dialogueWavPath: wavPath,
-        accompanimentPath: accompaniment,
-      );
 
       final exported = await engine.exportVideo(
         project,
@@ -460,6 +596,11 @@ class DubbingPipeline {
         );
       }
       project.outputPath = output;
+      final finalNotes = <String>[
+        if (separationWarning != null) separationWarning,
+        ...notes,
+      ];
+      project.error = finalNotes.isEmpty ? null : finalNotes.join(' ');
       // Preserve the private completed MP4 even if publishing to the gallery fails.
       await repository.save(project);
       try {
@@ -470,7 +611,10 @@ class DubbingPipeline {
         });
       } catch (error) {
         // A gallery error must not turn an already exported MP4 into a failed dub.
-        project.error = 'Video exported in Projects, but Movies auto-save failed: $error';
+        project.error = [
+          if (project.error != null) project.error,
+          'Video exported in Projects, but Movies auto-save failed: $error',
+        ].join(' ');
       }
 
       // STEP 8: Save completed project
@@ -482,7 +626,8 @@ class DubbingPipeline {
 
       return project;
     } catch (error) {
-      project.error = error.toString();
+      // Name the stage that was running so a failure report says where it broke.
+      project.error = 'Failed while ${project.stage.name}: $error';
       project.stage = ProjectStage.failed;
       try {
         await repository.save(project);

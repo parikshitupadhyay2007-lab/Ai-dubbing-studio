@@ -55,7 +55,6 @@ jobs:
           for file in \
             android/pubspec.yaml \
             android/lib/main.dart \
-            android/assets/otakudub_icon.png \
             android/assets/models/README.md \
             android/android/app/build.gradle.kts \
             android/android/app/src/main/kotlin/co/parikshit/otakudub/MainActivity.kt \
@@ -214,7 +213,11 @@ jobs:
             whisper_init_from_file_with_params \
             whisper_full \
             whisper_full_n_segments \
-            whisper_full_get_segment_text
+            whisper_full_get_segment_text \
+            whisper_full_get_segment_t0 \
+            whisper_full_get_segment_t1 \
+            whisper_full_get_segment_no_speech_prob \
+            whisper_full_lang_id
           do
             grep -q "$symbol" "$CPP/whisper.cpp/include/whisper.h" || {
               echo "::error::Missing Whisper API: $symbol"
@@ -375,7 +378,7 @@ jobs:
             ("hi_heroine", "hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium",
              "7d5e20c2d1e72de8ed772f222e679626", "hi"),
             ("en_young_male", "en/en_US/hfc_male/medium/en_US-hfc_male-medium",
-             "cd2fda1933f0653d3ddc85e5f30ebdd2", "en"),
+             "41c00fb6a9850c30c3aecfb4c03d1ac6", "en"),
           ]
           target = Path("android/assets/models/voices")
           for profile, remote, digest, language in voices:
@@ -601,6 +604,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test -s android/assets/otakudub_icon.png
+          test -s android/assets/otakudub_icon_foreground.png
           test -s android/android/app/src/main/res/mipmap-hdpi/ic_launcher.png
           grep -q 'android:icon="@mipmap/ic_launcher"' android/android/app/src/main/AndroidManifest.xml
 
