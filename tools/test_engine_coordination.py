@@ -35,7 +35,10 @@ class EngineCoordination(unittest.TestCase):
         self.assertIn("director.refineBatch", pipeline)
         self.assertIn("director.verifyBeforeSynthesis", pipeline)
         self.assertIn("line.speakerId != before.speakerId", source("android/lib/services/otakumind_director.dart"))
-        self.assertIn("Synthesis omitted dialogue segments.", pipeline)
+        self.assertIn("finalNotes", pipeline)
+        self.assertIn("could not be voiced and were left silent", pipeline)
+        self.assertIn("expectedIds.difference(returnedIds)", pipeline)
+        self.assertNotIn("Synthesis omitted dialogue segments.", pipeline)
     def test_native_four_stage_and_routing(self):
         native = source("android/android/app/src/main/kotlin/co/parikshit/otakudub/MainActivity.kt")
         graph = source("android/android/app/src/main/java/co/parikshit/otakudub/SupertonicReference.java")
