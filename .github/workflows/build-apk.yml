@@ -214,7 +214,11 @@ jobs:
             whisper_init_from_file_with_params \
             whisper_full \
             whisper_full_n_segments \
-            whisper_full_get_segment_text
+            whisper_full_get_segment_text \
+            whisper_full_get_segment_t0 \
+            whisper_full_get_segment_t1 \
+            whisper_full_get_segment_no_speech_prob \
+            whisper_full_lang_id
           do
             grep -q "$symbol" "$CPP/whisper.cpp/include/whisper.h" || {
               echo "::error::Missing Whisper API: $symbol"

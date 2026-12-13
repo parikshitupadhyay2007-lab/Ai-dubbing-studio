@@ -22,24 +22,18 @@ object DialogueAudioMixer {
     private const val CHUNK_FRAMES = 4096
     private const val WAV_HEADER_SIZE = 44L
 
-    private data class Source(
+    /** A synthesized clip held in memory (a few seconds of 16-bit audio).
+     *  The old version did a file seek plus byte reads for every output
+     *  sample, which made long videos take hours. */
+    private class Source(
         val clip: TimedDialogueClip,
-        val file: RandomAccessFile,
-        val sampleCount: Long
+        private val pcm: ShortArray
     ) {
+        val sampleCount: Long get() = pcm.size.toLong()
+
         fun sample(index: Long): Float {
-            if (index < 0L || index >= sampleCount) {
-                return 0f
-            }
-
-            file.seek(WAV_HEADER_SIZE + index * 2L)
-
-            val low = file.readUnsignedByte()
-            val high = file.readUnsignedByte()
-
-            val value = (low or (high shl 8)).toShort()
-
-            return value / 32768f
+            if (index < 0L || index >= pcm.size) return 0f
+            return pcm[index.toInt()] / 32768f
         }
 
         fun interpolated(position: Double): Float {
@@ -60,6 +54,23 @@ object DialogueAudioMixer {
 
             return a + (b - a) * fraction
         }
+    }
+
+    private fun loadPcm(file: File, segmentId: Int): ShortArray {
+        require(file.length() >= WAV_HEADER_SIZE) {
+            "Invalid WAV for segment $segmentId."
+        }
+        val bytes = file.readBytes()
+        val count = (bytes.size - WAV_HEADER_SIZE.toInt()) / 2
+        require(count > 0) { "Empty WAV for segment $segmentId." }
+        val pcm = ShortArray(count)
+        var offset = WAV_HEADER_SIZE.toInt()
+        for (i in 0 until count) {
+            pcm[i] = ((bytes[offset].toInt() and 0xff) or
+                (bytes[offset + 1].toInt() shl 8)).toShort()
+            offset += 2
+        }
+        return pcm
     }
 
     fun mix(
@@ -103,34 +114,7 @@ object DialogueAudioMixer {
 
         try {
             for (clip in timeline.clips) {
-                val file = RandomAccessFile(
-                    File(clip.wavPath),
-                    "r"
-                )
-
-                try {
-                    require(file.length() >= WAV_HEADER_SIZE) {
-                        "Invalid WAV for segment ${clip.segmentId}."
-                    }
-
-                    val sampleCount =
-                        (file.length() - WAV_HEADER_SIZE) / 2L
-
-                    require(sampleCount > 0L) {
-                        "Empty WAV for segment ${clip.segmentId}."
-                    }
-
-                    sources.add(
-                        Source(
-                            clip = clip,
-                            file = file,
-                            sampleCount = sampleCount
-                        )
-                    )
-                } catch (error: Exception) {
-                    file.close()
-                    throw error
-                }
+                sources.add(Source(clip, loadPcm(File(clip.wavPath), clip.segmentId)))
             }
 
             RandomAccessFile(temporary, "rw").use { output ->
@@ -199,17 +183,17 @@ object DialogueAudioMixer {
                         }
                     }
 
-                    for (value in mixed) {
+                    val block = ByteArray(count * 2)
+                    for (n in 0 until count) {
                         // Prevent PCM overflow when characters overlap.
                         val pcm = (
-                            value.coerceIn(-1f, 1f) * 32767f
-                        ).roundToInt().toShort()
+                            mixed[n].coerceIn(-1f, 1f) * 32767f
+                        ).roundToInt().toShort().toInt()
 
-                        output.writeByte(pcm.toInt() and 0xff)
-                        output.writeByte(
-                            (pcm.toInt() shr 8) and 0xff
-                        )
+                        block[n * 2] = (pcm and 0xff).toByte()
+                        block[n * 2 + 1] = ((pcm shr 8) and 0xff).toByte()
                     }
+                    output.write(block)
 
                     frame += count
                 }
@@ -230,10 +214,6 @@ object DialogueAudioMixer {
             return destination
 
         } finally {
-            sources.forEach { source ->
-                runCatching { source.file.close() }
-            }
-
             if (temporary.exists()) {
                 temporary.delete()
             }

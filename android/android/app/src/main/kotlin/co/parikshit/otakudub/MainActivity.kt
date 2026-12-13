@@ -231,6 +231,20 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
+                "releaseMind" -> {
+                    executor.execute {
+                        try {
+                            if (nativeAvailable) {
+                                nativeRelease()
+                                loadedModelPath = null
+                            }
+                        } catch (_: Exception) {
+                            // Best effort: the model reloads on demand.
+                        }
+                        runOnUiThread { result.success(mapOf("released" to true)) }
+                    }
+                }
+
                 "runtimeReady" -> {
                     result.success(nativeAvailable)
                 }
@@ -925,6 +939,21 @@ class MainActivity : FlutterActivity() {
                     val generated = if (input.isBlank()) {
                         ""
                     } else {
+                        // Small on-device models translate Japanese -> English much
+                        // better than Japanese -> Hindi, so Hindi goes through English.
+                        // If the English step fails we fall back to direct translation.
+                        var effectiveSource = sourceLanguage
+                        var effectiveInput = input
+                        if (!refine && targetLanguage == "hi" &&
+                            sourceLanguage != "en" && sourceLanguage != "hi") {
+                            val english = pivotToEnglish(input, sourceLanguage, segment)
+                            if (english != null) {
+                                effectiveSource = "en"
+                                effectiveInput = english
+                            }
+                        }
+                        val retryWords = maxSpokenWords(segment, targetLanguage)
+
                         val prompt = if (refine) {
                             refinementPrompt(
                                 input,
@@ -934,9 +963,10 @@ class MainActivity : FlutterActivity() {
                             )
                         } else {
                             translationPrompt(
-                                input,
-                                sourceLanguage,
-                                targetLanguage
+                                effectiveInput,
+                                effectiveSource,
+                                targetLanguage,
+                                segment
                             )
                         }
 
@@ -954,12 +984,14 @@ class MainActivity : FlutterActivity() {
                             // budgets on the original verbose prompt.
                             val request = if (attempt == 0) prompt else if (refine) {
                                 "/no_think\nRewrite this $targetLanguage spoken dialogue naturally " +
-                                    "without changing its meaning. Output only the spoken line.\n" +
+                                    "without changing its meaning, in at most $retryWords words. " +
+                                    "Output only the spoken line.\n" +
                                     "Dialogue: $input\nAnswer:"
                             } else {
-                                "/no_think\nTranslate this dialogue from $sourceLanguage to " +
-                                    "$targetLanguage. Output only the translation.\n" +
-                                    "Dialogue: $original\nAnswer:"
+                                "/no_think\nTranslate this dialogue from $effectiveSource to " +
+                                    "$targetLanguage in at most $retryWords words. " +
+                                    "Output only the translation.\n" +
+                                    "Dialogue: $effectiveInput\nAnswer:"
                             }
                             val response = nativeGenerate(
                                 request,
@@ -977,6 +1009,21 @@ class MainActivity : FlutterActivity() {
                                 accepted = cleanDialogue(response)
                                 break
                             } catch (error: IllegalStateException) {
+                                lastFailure = error
+                            }
+                        }
+                        // The English pivot can still yield poor Hindi: try one direct
+                        // translation before giving up on this line.
+                        if (accepted == null && !refine && effectiveSource != sourceLanguage) {
+                            try {
+                                val direct = nativeGenerate(
+                                    translationPrompt(input, sourceLanguage, targetLanguage, segment),
+                                    384
+                                )
+                                if (direct.isNotBlank() && !direct.startsWith("ERROR:")) {
+                                    accepted = cleanDialogue(direct)
+                                }
+                            } catch (error: Exception) {
                                 lastFailure = error
                             }
                         }
@@ -1015,11 +1062,54 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /** Japanese/other -> English, used as the first step of a Hindi translation.
+     *  Returns null if the model cannot produce clean English, so the caller
+     *  can fall back to direct translation instead of failing the whole run. */
+    private fun pivotToEnglish(
+        text: String,
+        sourceLanguage: String,
+        segment: Map<String, Any?>
+    ): String? {
+        for (attempt in 0 until 2) {
+            val request = if (attempt == 0) {
+                translationPrompt(text, sourceLanguage, "en", segment)
+            } else {
+                "/no_think\nTranslate this dialogue from $sourceLanguage to English. " +
+                    "Output only the translation.\nDialogue: $text\nAnswer:"
+            }
+            val response = try {
+                nativeGenerate(request, if (attempt == 0) 384 else 512)
+            } catch (error: Exception) {
+                return null
+            }
+            if (response.isBlank() || response.startsWith("ERROR:")) continue
+            try {
+                val cleaned = cleanDialogue(response)
+                if (cleaned.isNotBlank()) return cleaned
+            } catch (error: Exception) {
+                // Retry once, then fall back to direct translation.
+            }
+        }
+        return null
+    }
+
+    // Starting values; tune against real synthesized durations.
+    private fun maxSpokenWords(segment: Map<String, Any?>, targetLanguage: String): Int {
+        val start = (segment["start"] as? Number)?.toDouble() ?: 0.0
+        val end = (segment["end"] as? Number)?.toDouble() ?: start
+        val window = (end - start).coerceAtLeast(0.0)
+        val rate = if (targetLanguage == "hi") 2.3 else 2.7
+        val usable = (window - 0.15).coerceIn(0.3, 600.0)
+        return maxOf(1, (usable * rate * 1.10).toInt())
+    }
+
     private fun translationPrompt(
         dialogue: String,
         sourceLanguage: String,
-        targetLanguage: String
+        targetLanguage: String,
+        segment: Map<String, Any?>
     ): String {
+        val maxWords = maxSpokenWords(segment, targetLanguage)
 
         val target =
             if (targetLanguage == "hi") {
@@ -1041,6 +1131,8 @@ class MainActivity : FlutterActivity() {
 
             Preserve meaning, names and emotional intent.
             Use natural spoken language.
+            The line must be spoken in a short scene: use AT MOST $maxWords words.
+            Drop filler and repetition rather than exceeding $maxWords words.
             Do not explain anything.
             Return only the translated dialogue.
 
@@ -1076,6 +1168,15 @@ class MainActivity : FlutterActivity() {
         val duration =
             (end - start).coerceAtLeast(0.0)
 
+        val maxWords = maxSpokenWords(segment, targetLanguage)
+        val currentWords = translation.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+        val lengthRule = if (currentWords > maxWords) {
+            "- The existing translation has $currentWords words but only $maxWords fit. " +
+                "Shorten it to AT MOST $maxWords words, keeping the core meaning."
+        } else {
+            "- Keep it at or under $maxWords words."
+        }
+
         return """
             /no_think
             You are OtakuMind, an anime dubbing dialogue editor.
@@ -1086,7 +1187,8 @@ class MainActivity : FlutterActivity() {
             - Preserve the original meaning.
             - Keep names and important story details unchanged.
             - Make the dialogue natural and emotionally appropriate.
-            - Keep it concise for approximately $duration seconds.
+            $lengthRule
+            - The scene lasts $duration seconds.
             - Do not invent dialogue.
             - Do not add explanations, labels or quotation marks.
             - Output only one refined dialogue line.

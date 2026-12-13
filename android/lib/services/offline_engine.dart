@@ -266,6 +266,16 @@ class OfflineEngine {
     });
   }
 
+  /// Frees the language model's memory (about 1-2 GB) before voice synthesis.
+  /// Best effort: a failure here never stops the dub.
+  Future<void> releaseLanguageModel() async {
+    try {
+      await _invoke('releaseMind', <String, dynamic>{});
+    } catch (_) {
+      // Best effort: the model simply reloads on demand.
+    }
+  }
+
   Future<Map<String, dynamic>> refineDialogue(
     DubProject project,
   ) async {

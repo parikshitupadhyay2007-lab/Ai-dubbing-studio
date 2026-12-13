@@ -33,7 +33,10 @@ class SupertonicSpeechSynthesizer(
     fun synthesize(request: VoiceSynthesisRequest, outputDirectory: File): List<SynthesizedDialogueClip> {
         check(!closed)
         require(outputDirectory.isDirectory || outputDirectory.mkdirs())
-        return request.segments.sortedWith(compareBy<NativeDialogueSegment> { it.start }.thenBy { it.id }).map { segment ->
+        val ordered = request.segments.sortedWith(compareBy<NativeDialogueSegment> { it.start }.thenBy { it.id })
+        val failures = ArrayList<String>()
+        val clips = ordered.mapIndexedNotNull { index, segment ->
+            try {
             val voice = request.characterVoices[segment.speakerId]
             require(voice == segment.voiceId) { "Character voice assignment mismatch" }
             require(request.voices.containsKey(voice)) { "Uninstalled character voice" }
@@ -59,8 +62,15 @@ class SupertonicSpeechSynthesizer(
                 "excited" -> "<laugh>"
                 else -> ""
             }
-            val window = segment.end - segment.start
-            require(window > 0.0 && segment.text.isNotBlank())
+            val nominalWindow = segment.end - segment.start
+            // A line may borrow up to 0.8 s of the silence after it, but never
+            // runs into the next line (60 ms gap kept). This stops overlapping
+            // speech while avoiding unnatural speed-ups.
+            val nextStart = ordered.getOrNull(index + 1)?.start
+            val borrowLimit = if (nextStart != null) nextStart - 0.06 - segment.start
+                else nominalWindow + 0.8
+            val window = maxOf(nominalWindow, minOf(nominalWindow + 0.8, borrowLimit))
+            require(nominalWindow > 0.0 && segment.text.isNotBlank())
             val text = expressivePrefix + segment.text
             val preset = style(styleId)
             var result = engine.call(text, request.targetLanguage, preset, 8, 1.05f, 0.15f, env)
@@ -78,9 +88,28 @@ class SupertonicSpeechSynthesizer(
                     }
                 }
             }
-            val count = (result.duration[0] * engine.sampleRate).toInt().coerceIn(0, result.wav.size)
+            var count = (result.duration[0] * engine.sampleRate).toInt().coerceIn(0, result.wav.size)
+            // Last resort for a line that is still too long: speak faster (up to 1.6x),
+            // then fade-trim. One overlong line must never abort the whole dub.
+            val maxSamples = maxOf(1, (window * 1.12 * engine.sampleRate).toInt())
+            if (count > maxSamples && window >= 0.3) {
+                val speed = (1.05 * (count.toDouble() / engine.sampleRate) / window * 1.05)
+                    .coerceIn(1.05, 1.6).toFloat()
+                val fast = engine.call(text, request.targetLanguage, preset, 8, speed, 0.15f, env)
+                val fastCount = (fast.duration[0] * engine.sampleRate).toInt().coerceIn(0, fast.wav.size)
+                if (fastCount in 1 until count) {
+                    result = fast
+                    count = fastCount
+                }
+            }
             require(count > 0) { "Supertonic produced no samples for segment ${segment.id}" }
-            val samples = result.wav.copyOf(count)
+            val samples = result.wav.copyOf(minOf(count, maxSamples))
+            if (samples.size < count) {
+                val fadeSamples = (0.03 * engine.sampleRate).toInt().coerceIn(1, samples.size)
+                for (k in 0 until fadeSamples) {
+                    samples[samples.size - 1 - k] = samples[samples.size - 1 - k] * (k / fadeSamples.toFloat())
+                }
+            }
             var power = 0.0
             var peak = 0.0
             for (sample in samples) {
@@ -89,17 +118,29 @@ class SupertonicSpeechSynthesizer(
                 power += value * value
                 if (value > peak) peak = value
             }
-            require(sqrt(power / count) >= 0.0001 && peak >= 0.001 && peak < 0.9999695) {
-                "Supertonic output is silent or clipping"
+            require(sqrt(power / samples.size) >= 0.0001 && peak >= 0.001) {
+                "Supertonic output is silent for segment ${segment.id}"
             }
-            require(count.toDouble() / engine.sampleRate <= window * 1.12) {
-                "Supertonic output exceeds dialogue timing window for segment ${segment.id}"
+            if (peak > 0.98) {
+                // Scale loud lines down instead of rejecting them as clipping.
+                val gain = (0.98 / peak).toFloat()
+                for (i in samples.indices) samples[i] = samples[i] * gain
             }
             val output = VoiceWavWriter.write(File(outputDirectory, "segment_${segment.id}.wav"),
                 samples, engine.sampleRate)
             SynthesizedDialogueClip(segment.id, segment.speakerId, segment.voiceId,
                 segment.start, segment.end, output.absolutePath, engine.sampleRate)
+            } catch (failure: Exception) {
+                // One bad line must not discard every other synthesized line.
+                failures.add("segment ${segment.id}: ${failure.message}")
+                null
+            }
         }
+        if (clips.isEmpty()) {
+            throw IllegalStateException(
+                "Speech synthesis failed for every line. First error: ${failures.firstOrNull()}")
+        }
+        return clips
     }
     override fun close() {
         if (closed) return
