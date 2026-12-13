@@ -55,7 +55,6 @@ jobs:
           for file in \
             android/pubspec.yaml \
             android/lib/main.dart \
-            android/assets/otakudub_icon.png \
             android/assets/models/README.md \
             android/android/app/build.gradle.kts \
             android/android/app/src/main/kotlin/co/parikshit/otakudub/MainActivity.kt \
@@ -605,6 +604,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test -s android/assets/otakudub_icon.png
+          test -s android/assets/otakudub_icon_foreground.png
           test -s android/android/app/src/main/res/mipmap-hdpi/ic_launcher.png
           grep -q 'android:icon="@mipmap/ic_launcher"' android/android/app/src/main/AndroidManifest.xml
 
