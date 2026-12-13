@@ -378,7 +378,7 @@ jobs:
             ("hi_heroine", "hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium",
              "7d5e20c2d1e72de8ed772f222e679626", "hi"),
             ("en_young_male", "en/en_US/hfc_male/medium/en_US-hfc_male-medium",
-             "cd2fda1933f0653d3ddc85e5f30ebdd2", "en"),
+             "41c00fb6a9850c30c3aecfb4c03d1ac6", "en"),
           ]
           target = Path("android/assets/models/voices")
           for profile, remote, digest, language in voices:
