@@ -127,7 +127,9 @@ class VoiceModelDownloader {
       await temporaryModel.rename(model.path);
       await temporaryConfig.rename(config.path);
 
-      return VoiceModelConfig.load(
+      // Await inside the try block: an unawaited future would let a load
+      // error escape and the finally block would delete files too early.
+      return await VoiceModelConfig.load(
         modelPath: model.path,
         configPath: config.path,
         expectedLanguage: language,

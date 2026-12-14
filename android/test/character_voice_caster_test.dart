@@ -64,6 +64,42 @@ void main() {
     expect(styles.toSet().length, 5);
   });
 
+  test('six characters with role requests receive six distinct voices', () {
+    final project = DubProject(
+      id: 'voice-test', title: 'test', sourcePath: 'source.mp4',
+      targetLanguage: 'hi',
+      segments: [
+        line(1, 'm1'), line(2, 'm2'), line(3, 'm3'),
+        line(4, 'm4'), line(5, 'f1'), line(6, 'f2'),
+      ],
+    );
+    final report = const CharacterVoiceCaster().assign(project, preferredRoles: {
+      'm1': VoiceRole.male, 'm2': VoiceRole.male,
+      'm3': VoiceRole.male, 'm4': VoiceRole.male,
+      'f1': VoiceRole.female, 'f2': VoiceRole.female,
+    });
+    expect(report.speakerCount, 6);
+    expect(report.distinctVoices, 6);
+    expect(report.everyCharacterHasOwnVoice, isTrue);
+    expect(report.sharedVoices, isEmpty);
+  });
+
+  test('a cast larger than the style pool reports shared voices', () {
+    final project = DubProject(
+      id: 'large', title: 'test', sourcePath: 'source.mp4',
+      targetLanguage: 'hi',
+      segments: [for (var i = 1; i <= 12; i++) line(i, 'speaker_$i')],
+    );
+    final report = const CharacterVoiceCaster().assign(project, preferredRoles: {
+      for (var i = 1; i <= 12; i++) 'speaker_$i': VoiceRole.male,
+    });
+    expect(report.speakerCount, 12);
+    expect(report.distinctVoices, 10);
+    expect(report.everyCharacterHasOwnVoice, isFalse);
+    expect(report.sharedVoices, isNotEmpty);
+    expect(project.segments.every((s) => s.voiceId.isNotEmpty), isTrue);
+  });
+
   test('saved casting is preserved rather than overwritten', () {
     final project = DubProject(
       id: 'test', title: 'test', sourcePath: 'source.mp4',
